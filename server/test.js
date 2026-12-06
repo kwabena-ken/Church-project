@@ -26,8 +26,8 @@ async function test(name, fn) {
   }
 }
 
-async function req(method, endpoint, { token, body } = {}) {
-  const headers = {};
+async function req(method, endpoint, { token, body, headers: extraHeaders } = {}) {
+  const headers = { ...(extraHeaders || {}) };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(`${BASE}${endpoint}`, {
@@ -616,7 +616,158 @@ async function run() {
     assert(reimbLines[1].includes('250.00'));
   });
 
-  console.log(`\nAll ${passed} Phase 4 test groups passed!\n`);
+  // 10. Security hardening regression tests
+  await test('Security: case/whitespace duplicate MoMo transaction ID variations are blocked (409)', async () => {
+    const lowerDup = await req('POST', '/offerings', {
+      token: leader1Token,
+      body: { amount: 80, meeting_date: '2026-12-05', momo_transaction_id: 'momo-pend-3003' }
+    });
+    assert.equal(lowerDup.status, 409);
+
+    const spacedDup = await req('POST', '/offerings', {
+      token: leader1Token,
+      body: { amount: 80, meeting_date: '2026-12-05', momo_transaction_id: '  momo - pend-3003  ' }
+    });
+    assert.equal(spacedDup.status, 409);
+
+    // Invalid formula characters in txn ID are rejected
+    const formulaTxn = await req('POST', '/offerings', {
+      token: leader1Token,
+      body: { amount: 80, meeting_date: '2026-12-05', momo_transaction_id: '=CMD|123456' }
+    });
+    assert.equal(formulaTxn.status, 400);
+  });
+
+  await test('Security: CSV formula injection is neutralized in exported CSV files', async () => {
+    const sub = await req('POST', '/offerings', {
+      token: leader1Token,
+      body: { amount: 55, meeting_date: '2026-12-06', momo_transaction_id: 'MOMO-CSV-4004' }
+    });
+    assert.equal(sub.status, 201);
+
+    const rej = await req('PATCH', `/offerings/${sub.json.offering.id}/reject`, {
+      token: treasurerToken,
+      body: { reason: '=HYPERLINK("http://evil.example","click")' }
+    });
+    assert.equal(rej.status, 200);
+
+    const csvRes = await req('GET', '/offerings/export?q=MOMO-CSV-4004', { token: adminToken });
+    assert.equal(csvRes.status, 200);
+    const lines = csvRes.text.replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+    assert.equal(lines.length, 2);
+    // Formula cell must be prefixed with single quote inside CSV quotes
+    assert(lines[1].includes(`"'=HYPERLINK(`), `Expected formula to be neutralized, got: ${lines[1]}`);
+  });
+
+  await test('Security: token_version invalidates previous JWTs immediately on password change', async () => {
+    const oldToken = leader1Token;
+    const changed = await req('POST', '/auth/change-password', {
+      token: oldToken,
+      body: {
+        current_password: 'LeaderPersonalPass1!',
+        new_password: 'LeaderPersonalPass2!'
+      }
+    });
+    assert.equal(changed.status, 200);
+    leader1Token = changed.json.token;
+
+    // Old token must be rejected with 401 immediately
+    const oldCheck = await req('GET', '/auth/me', { token: oldToken });
+    assert.equal(oldCheck.status, 401);
+
+    // New token works
+    const newCheck = await req('GET', '/auth/me', { token: leader1Token });
+    assert.equal(newCheck.status, 200);
+  });
+
+  await test('Security: HttpOnly cookie login, cookie auth, CSRF origin block, and logout work cleanly', async () => {
+    const login = await req('POST', '/auth/login', {
+      body: { phone: leader1Phone, password: 'LeaderPersonalPass2!' }
+    });
+    assert.equal(login.status, 200);
+    const setCookie = login.headers.get('set-cookie') || '';
+    assert(setCookie.includes('cot_session='), 'Expected cot_session cookie');
+    assert(/HttpOnly/i.test(setCookie), 'Expected HttpOnly flag');
+    assert(/SameSite=Lax/i.test(setCookie), 'Expected SameSite=Lax flag');
+
+    const cookiePair = setCookie.split(';')[0];
+
+    // Authenticate using ONLY the HttpOnly cookie (no Bearer header)
+    const me = await req('GET', '/auth/me', { headers: { Cookie: cookiePair } });
+    assert.equal(me.status, 200);
+    assert.equal(me.json.user.phone, leader1Phone);
+
+    // Cross-origin POST with untrusted Origin is blocked (403)
+    const csrfBlocked = await req('POST', '/offerings', {
+      headers: { Cookie: cookiePair, Origin: 'https://evil.example' },
+      body: { amount: 10, meeting_date: '2026-12-06', momo_transaction_id: 'MOMO-CSRF-9999' }
+    });
+    assert.equal(csrfBlocked.status, 403);
+
+    // Logout clears the session cookie
+    const logout = await req('POST', '/auth/logout', { headers: { Cookie: cookiePair } });
+    assert.equal(logout.status, 200);
+    const clearedCookie = logout.headers.get('set-cookie') || '';
+    assert(clearedCookie.includes('cot_session=;'), 'Expected cleared cot_session cookie');
+  });
+
+  await test('Security: HTTP headers, strict CORS, input bounds, self-reset guard & bulk import row cap', async () => {
+    const health = await req('GET', '/health', { headers: { Origin: 'https://evil.example' } });
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.get('x-powered-by'), null);
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(health.headers.get('x-frame-options'), 'DENY');
+    assert(health.headers.get('content-security-policy').includes("frame-ancestors 'none'"));
+    assert.equal(health.headers.get('access-control-allow-origin'), null);
+
+    // Invalid calendar date (Feb 30) & excessive amount & >2 decimals -> 400
+    const badDate = await req('POST', '/offerings', {
+      token: leader1Token,
+      body: { amount: 50, meeting_date: '2026-02-30', momo_transaction_id: 'MOMO-DATE-1111' }
+    });
+    assert.equal(badDate.status, 400);
+
+    const hugeAmt = await req('POST', '/offerings', {
+      token: leader1Token,
+      body: { amount: 5000000, meeting_date: '2026-12-06', momo_transaction_id: 'MOMO-AMT-1111' }
+    });
+    assert.equal(hugeAmt.status, 400);
+
+    const extraDec = await req('POST', '/offerings', {
+      token: leader1Token,
+      body: { amount: 10.123, meeting_date: '2026-12-06', momo_transaction_id: 'MOMO-DEC-1111' }
+    });
+    assert.equal(extraDec.status, 400);
+
+    // Password > 72 bytes -> 400
+    const longPw = await req('POST', '/auth/change-password', {
+      token: leader1Token,
+      body: { current_password: 'LeaderPersonalPass2!', new_password: 'A'.repeat(73) }
+    });
+    assert.equal(longPw.status, 400);
+
+    // Admin cannot reset own password via reset-password endpoint -> 400
+    const meAdmin = await req('GET', '/auth/me', { token: adminToken });
+    const selfReset = await req('POST', `/auth/users/${meAdmin.json.user.id}/reset-password`, {
+      token: adminToken
+    });
+    assert.equal(selfReset.status, 400);
+
+    // Bulk CSV import > 250 rows -> 400
+    const tooManyRows = Array.from({ length: 251 }, (_, i) => ({
+      zone_name: 'Batch Zone',
+      cell_name: `Batch Cell ${i}`,
+      leader_name: `Leader ${i}`,
+      leader_phone: `025500${String(i).padStart(4, '0')}`
+    }));
+    const overCap = await req('POST', '/cells/import', {
+      token: adminToken,
+      body: { rows: tooManyRows, dry_run: true }
+    });
+    assert.equal(overCap.status, 400);
+  });
+
+  console.log(`\nAll ${passed} Phase 4 + Security test groups passed!\n`);
 }
 
 run()

@@ -1,7 +1,15 @@
 const express = require('express');
 const db = require('../db');
 const { authenticate, requireRole } = require('../auth');
-const { logAudit, toCsv } = require('../utils');
+const {
+  logAudit,
+  toCsv,
+  normalizeTxnId,
+  isValidTxnId,
+  isValidCalendarDate,
+  parseAndValidateAmount,
+  escapeLike
+} = require('../utils');
 
 const router = express.Router();
 
@@ -11,8 +19,10 @@ function queryOfferings(query = {}) {
 
   const q = String(query.q || '').trim();
   if (q) {
-    const like = `%${q}%`;
-    conditions.push('(o.momo_transaction_id LIKE ? OR u.name LIKE ? OR c.name LIKE ?)');
+    const like = `%${escapeLike(q)}%`;
+    conditions.push(
+      "(o.momo_transaction_id LIKE ? ESCAPE '\\' OR u.name LIKE ? ESCAPE '\\' OR c.name LIKE ? ESCAPE '\\')"
+    );
     params.push(like, like, like);
   }
 
@@ -44,13 +54,13 @@ function queryOfferings(query = {}) {
   }
 
   const from = String(query.from || '').trim();
-  if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
+  if (from && isValidCalendarDate(from)) {
     conditions.push('o.meeting_date >= ?');
     params.push(from);
   }
 
   const to = String(query.to || '').trim();
-  if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
+  if (to && isValidCalendarDate(to)) {
     conditions.push('o.meeting_date <= ?');
     params.push(to);
   }
@@ -75,19 +85,23 @@ function queryOfferings(query = {}) {
 router.post('/', authenticate, requireRole('leader'), (req, res) => {
   const { amount, meeting_date, momo_transaction_id } = req.body || {};
 
-  if (!amount || !meeting_date || !momo_transaction_id) {
+  if (amount === undefined || amount === null || amount === '' || !meeting_date || !momo_transaction_id) {
     return res.status(400).json({ error: 'Amount, meeting date and momo transaction ID are required' });
   }
-  const parsedAmount = Number(amount);
-  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-    return res.status(400).json({ error: 'Amount must be a positive number' });
+  const amountCheck = parseAndValidateAmount(amount);
+  if (!amountCheck.ok) {
+    return res.status(400).json({ error: amountCheck.error });
   }
-  const txnId = String(momo_transaction_id).trim();
-  if (txnId.length < 6 || txnId.length > 40) {
-    return res.status(400).json({ error: 'Momo transaction ID must be between 6 and 40 characters' });
+  const parsedAmount = amountCheck.value;
+
+  const txnId = normalizeTxnId(momo_transaction_id);
+  if (!isValidTxnId(txnId)) {
+    return res.status(400).json({
+      error: 'Momo transaction ID must be 6–40 letters, numbers, dots, underscores, or hyphens'
+    });
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(meeting_date)) {
-    return res.status(400).json({ error: 'Meeting date must be in YYYY-MM-DD format' });
+  if (!isValidCalendarDate(meeting_date)) {
+    return res.status(400).json({ error: 'Meeting date must be a valid calendar date (YYYY-MM-DD)' });
   }
 
   if (!req.user.cell_id) {
@@ -99,9 +113,9 @@ router.post('/', authenticate, requireRole('leader'), (req, res) => {
   }
 
   // Only block duplicate transaction IDs on active (pending or verified) submissions;
-  // rejected offerings can be resubmitted with the same transaction ID.
+  // normalized & case-insensitive so casing/spacing variations cannot bypass duplicate detection.
   const duplicate = db.prepare(
-    "SELECT id FROM offerings WHERE momo_transaction_id = ? AND status != 'rejected'"
+    "SELECT id FROM offerings WHERE momo_transaction_id = ? COLLATE NOCASE AND status != 'rejected'"
   ).get(txnId);
   if (duplicate) {
     logAudit(db, req.user.id, 'duplicate_submission', `Blocked duplicate transaction ID "${txnId}"`);
@@ -219,10 +233,14 @@ router.patch('/:id/verify', authenticate, requireRole('treasurer'), (req, res) =
     return res.status(400).json({ error: `Offering is already ${offering.status}` });
   }
 
-  db.prepare(`
+  const update = db.prepare(`
     UPDATE offerings SET status = 'verified', verified_by = ?, verified_at = datetime('now')
-    WHERE id = ?
+    WHERE id = ? AND status = 'pending'
   `).run(req.user.id, offering.id);
+
+  if (update.changes !== 1) {
+    return res.status(409).json({ error: 'Offering status changed concurrently' });
+  }
 
   logAudit(
     db,
@@ -236,9 +254,12 @@ router.patch('/:id/verify', authenticate, requireRole('treasurer'), (req, res) =
 
 // Treasurer ONLY rejects a pending offering with a reason
 router.patch('/:id/reject', authenticate, requireRole('treasurer'), (req, res) => {
-  const { reason } = req.body || {};
-  if (!reason || !String(reason).trim()) {
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason) {
     return res.status(400).json({ error: 'A rejection reason is required' });
+  }
+  if (reason.length > 500) {
+    return res.status(400).json({ error: 'Rejection reason must be 500 characters or fewer' });
   }
 
   const offering = db.prepare('SELECT * FROM offerings WHERE id = ?').get(req.params.id);
@@ -247,11 +268,15 @@ router.patch('/:id/reject', authenticate, requireRole('treasurer'), (req, res) =
     return res.status(400).json({ error: `Offering is already ${offering.status}` });
   }
 
-  db.prepare(
-    "UPDATE offerings SET status = 'rejected', rejection_reason = ?, verified_by = ?, verified_at = datetime('now') WHERE id = ?"
-  ).run(String(reason).trim(), req.user.id, offering.id);
+  const update = db.prepare(
+    "UPDATE offerings SET status = 'rejected', rejection_reason = ?, verified_by = ?, verified_at = datetime('now') WHERE id = ? AND status = 'pending'"
+  ).run(reason, req.user.id, offering.id);
 
-  logAudit(db, req.user.id, 'reject_offering', `Rejected offering #${offering.id}: ${String(reason).trim()}`);
+  if (update.changes !== 1) {
+    return res.status(409).json({ error: 'Offering status changed concurrently' });
+  }
+
+  logAudit(db, req.user.id, 'reject_offering', `Rejected offering #${offering.id}: ${reason}`);
 
   res.json({ offering: db.prepare('SELECT * FROM offerings WHERE id = ?').get(offering.id) });
 });

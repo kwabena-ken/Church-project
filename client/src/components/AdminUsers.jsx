@@ -319,9 +319,11 @@ export function AdminUsers({ currentUser, users, cells, onChanged }) {
               <button type="button" className="btn btn-outline btn-sm" onClick={() => startEdit(u)}>
                 Edit
               </button>
-              <button type="button" className="btn btn-outline btn-sm" onClick={() => resetPassword(u)}>
-                Reset PW
-              </button>
+              {u.id !== currentUser.id && (
+                <button type="button" className="btn btn-outline btn-sm" onClick={() => resetPassword(u)}>
+                  Reset PW
+                </button>
+              )}
               {u.is_active ? (
                 u.id !== currentUser.id && (
                   <button

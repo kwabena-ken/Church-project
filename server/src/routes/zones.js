@@ -22,8 +22,8 @@ router.get('/', authenticate, requireRole('treasurer', 'admin'), (req, res) => {
 // Create a new zone
 router.post('/', authenticate, requireRole('admin'), (req, res) => {
   const name = String(req.body?.name || '').trim();
-  if (!name) {
-    return res.status(400).json({ error: 'Zone name is required' });
+  if (!name || name.length > 100) {
+    return res.status(400).json({ error: 'Zone name must be between 1 and 100 characters' });
   }
 
   const existing = db.prepare('SELECT id FROM zones WHERE LOWER(name) = LOWER(?)').get(name);
@@ -49,8 +49,8 @@ router.patch('/:id', authenticate, requireRole('admin'), (req, res) => {
   }
 
   const name = String(req.body?.name || '').trim();
-  if (!name) {
-    return res.status(400).json({ error: 'Zone name is required' });
+  if (!name || name.length > 100) {
+    return res.status(400).json({ error: 'Zone name must be between 1 and 100 characters' });
   }
 
   const duplicate = db.prepare('SELECT id FROM zones WHERE LOWER(name) = LOWER(?) AND id != ?')

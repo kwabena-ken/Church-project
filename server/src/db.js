@@ -37,6 +37,7 @@ db.exec(`
     cell_id INTEGER,
     is_active INTEGER NOT NULL DEFAULT 1,
     must_change_password INTEGER NOT NULL DEFAULT 0,
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (cell_id) REFERENCES cells(id)
   );
@@ -79,7 +80,7 @@ db.exec(`
   );
 `);
 
-// --- Idempotent migrations for databases created before Phase 4 ---
+// --- Idempotent migrations for databases created before Phase 4 / security hardening ---
 
 function hasColumn(table, column) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all();
@@ -88,6 +89,10 @@ function hasColumn(table, column) {
 
 if (!hasColumn('users', 'must_change_password')) {
   db.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;');
+}
+
+if (!hasColumn('users', 'token_version')) {
+  db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;');
 }
 
 if (!hasColumn('cells', 'is_active')) {
@@ -138,6 +143,14 @@ if (offeringsSchema && /momo_transaction_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(
   }
 }
 
+// Upgrade idx_offerings_active_txn to case-insensitive COLLATE NOCASE if an older case-sensitive index exists
+const activeTxnIdx = db.prepare(
+  "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_offerings_active_txn'"
+).get();
+if (activeTxnIdx && !/COLLATE\s+NOCASE/i.test(activeTxnIdx.sql || '')) {
+  db.exec('DROP INDEX idx_offerings_active_txn;');
+}
+
 // Partial unique indexes
 db.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_leader_per_cell
@@ -145,7 +158,7 @@ db.exec(`
     WHERE role = 'leader' AND is_active = 1 AND cell_id IS NOT NULL;
 
   CREATE UNIQUE INDEX IF NOT EXISTS idx_offerings_active_txn
-    ON offerings(momo_transaction_id)
+    ON offerings(momo_transaction_id COLLATE NOCASE)
     WHERE status != 'rejected';
 `);
 

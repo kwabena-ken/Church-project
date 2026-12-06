@@ -5,13 +5,21 @@ export const money = (n) => `GHS ${Number(n || 0).toFixed(2)}`;
 export const StatusBadge = ({ status }) =>
   React.createElement('span', { className: `badge badge-${status}` }, status);
 
-export function escapeCsvCell(value) {
-  if (value === null || value === undefined) return '';
-  const str = String(value);
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
+// Neutralize spreadsheet formula triggers (=, +, -, @, tab, CR) to prevent CSV formula injection
+function neutralizeFormula(str) {
+  if (/^[\t\r\n ]*[=+\-@]|^[\t\r]/.test(str)) {
+    return `'${str}`;
   }
   return str;
+}
+
+export function escapeCsvCell(value) {
+  if (value === null || value === undefined) return '';
+  const safe = neutralizeFormula(String(value));
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
 }
 
 export function buildCsv(headers, rows) {

@@ -3,11 +3,7 @@ import {
   api,
   apiDownload,
   buildQuery,
-  getToken,
-  getUser,
-  saveSession,
-  updateStoredUser,
-  clearSession
+  clearLegacyStorage
 } from './api';
 import { money, StatusBadge } from './utils';
 import { ForceChangePassword, ChangePasswordModal } from './components/PasswordModals';
@@ -63,7 +59,6 @@ function Login({ onLogin }) {
         method: 'POST',
         body: JSON.stringify({ phone, password })
       });
-      saveSession(data.token, data.user);
       onLogin(data.user);
     } catch (err) {
       setError(err.message);
@@ -803,28 +798,43 @@ function AdminHome({ user }) {
 /* ---------------- ROOT APP ---------------- */
 
 export default function App() {
-  const [user, setUser] = useState(getUser());
+  const [user, setUser] = useState(null);
+  const [checkingSession, setCheckingSession] = useState(true);
   const [showChangePw, setShowChangePw] = useState(false);
 
-  const logout = () => {
-    clearSession();
+  const logout = async () => {
+    try {
+      await api('/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local UI state even if offline
+    }
+    clearLegacyStorage();
     setShowChangePw(false);
     setUser(null);
   };
 
-  // Refresh live user profile on mount so must_change_password and cell assignments stay in sync
+  // Restore active HttpOnly cookie session on mount and clean up any legacy localStorage tokens
   useEffect(() => {
-    if (!getToken()) return;
+    clearLegacyStorage();
     api('/auth/me')
       .then((data) => {
-        updateStoredUser(data.user);
         setUser(data.user);
       })
       .catch(() => {
-        clearSession();
         setUser(null);
+      })
+      .finally(() => {
+        setCheckingSession(false);
       });
   }, []);
+
+  if (checkingSession) {
+    return (
+      <div className="login-wrap">
+        <p className="muted">Loading…</p>
+      </div>
+    );
+  }
 
   if (!user) return <Login onLogin={setUser} />;
 

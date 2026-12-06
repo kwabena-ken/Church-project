@@ -1,6 +1,6 @@
 const bcrypt = require('bcryptjs');
 const db = require('./src/db');
-const { logAudit } = require('./src/utils');
+const { logAudit, normalizePhone } = require('./src/utils');
 
 const isCleanMode = process.argv.includes('--clean') || process.env.SEED_MODE === 'clean';
 
@@ -11,11 +11,11 @@ if (adminExists) {
 }
 
 const adminName = process.env.SEED_ADMIN_NAME || 'Church Admin';
-const adminPhone = process.env.SEED_ADMIN_PHONE || '0000000000';
+const adminPhone = normalizePhone(process.env.SEED_ADMIN_PHONE || '0000000000');
 const adminPassword = process.env.SEED_ADMIN_PASSWORD || 'ChangeMe123!';
 
 const treasurerName = process.env.SEED_TREASURER_NAME || 'Church Treasurer';
-const treasurerPhone = process.env.SEED_TREASURER_PHONE || '0000000001';
+const treasurerPhone = normalizePhone(process.env.SEED_TREASURER_PHONE || '0000000001');
 const treasurerPassword = process.env.SEED_TREASURER_PASSWORD || adminPassword;
 
 if (adminPhone === treasurerPhone) {

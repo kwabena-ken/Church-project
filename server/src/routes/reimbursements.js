@@ -1,7 +1,7 @@
 const express = require('express');
 const db = require('../db');
 const { authenticate, requireRole } = require('../auth');
-const { logAudit, toCsv } = require('../utils');
+const { logAudit, toCsv, isValidCalendarDate, escapeLike } = require('../utils');
 
 const router = express.Router();
 
@@ -11,8 +11,10 @@ function queryReimbursements(query = {}) {
 
   const q = String(query.q || '').trim();
   if (q) {
-    const like = `%${q}%`;
-    conditions.push('(o.momo_transaction_id LIKE ? OR c.name LIKE ? OR payee.name LIKE ? OR payer.name LIKE ?)');
+    const like = `%${escapeLike(q)}%`;
+    conditions.push(
+      "(o.momo_transaction_id LIKE ? ESCAPE '\\' OR c.name LIKE ? ESCAPE '\\' OR payee.name LIKE ? ESCAPE '\\' OR payer.name LIKE ? ESCAPE '\\')"
+    );
     params.push(like, like, like, like);
   }
 
@@ -33,13 +35,13 @@ function queryReimbursements(query = {}) {
   }
 
   const from = String(query.from || '').trim();
-  if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
+  if (from && isValidCalendarDate(from)) {
     conditions.push('o.meeting_date >= ?');
     params.push(from);
   }
 
   const to = String(query.to || '').trim();
-  if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
+  if (to && isValidCalendarDate(to)) {
     conditions.push('o.meeting_date <= ?');
     params.push(to);
   }
@@ -101,8 +103,15 @@ router.post('/', authenticate, requireRole('treasurer'), (req, res) => {
   const paidTo = db.prepare("SELECT id FROM users WHERE cell_id = ? AND role = 'leader' AND is_active = 1")
     .get(offering.cell_id);
 
-  db.prepare('INSERT INTO reimbursements (offering_id, paid_to, amount, paid_by) VALUES (?, ?, ?, ?)')
-    .run(offering.id, paidTo ? paidTo.id : offering.submitted_by, offering.amount, req.user.id);
+  try {
+    db.prepare('INSERT INTO reimbursements (offering_id, paid_to, amount, paid_by) VALUES (?, ?, ?, ?)')
+      .run(offering.id, paidTo ? paidTo.id : offering.submitted_by, offering.amount, req.user.id);
+  } catch (err) {
+    if (String(err.message || '').includes('UNIQUE constraint failed')) {
+      return res.status(409).json({ error: 'This offering has already been reimbursed' });
+    }
+    throw err;
+  }
 
   logAudit(
     db,

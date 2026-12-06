@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { api, saveSession } from '../api';
+import { api } from '../api';
 import { copyToClipboard } from '../utils';
 
 export function ForceChangePassword({ user, onChanged, onLogout }) {
@@ -34,7 +34,6 @@ export function ForceChangePassword({ user, onChanged, onLogout }) {
           new_password: newPassword
         })
       });
-      saveSession(data.token, data.user);
       onChanged(data.user);
     } catch (err) {
       setError(err.message);
@@ -131,7 +130,6 @@ export function ChangePasswordModal({ onClose, onChanged }) {
           new_password: newPassword
         })
       });
-      saveSession(data.token, data.user);
       onChanged && onChanged(data.user);
       setSuccess('Password updated successfully!');
       setCurrentPassword('');

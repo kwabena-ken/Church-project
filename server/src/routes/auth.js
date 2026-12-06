@@ -3,37 +3,85 @@ const bcrypt = require('bcryptjs');
 const db = require('../db');
 const {
   signToken,
+  setSessionCookie,
+  clearSessionCookie,
   authenticate,
   authenticateAllowPasswordChange,
   requireRole
 } = require('../auth');
-const { generateTempPassword, logAudit } = require('../utils');
+const {
+  generateTempPassword,
+  logAudit,
+  normalizePhone,
+  isValidPhone,
+  validatePassword
+} = require('../utils');
 
 const router = express.Router();
 
-const MAX_ATTEMPTS = 5;
+const MAX_ATTEMPTS_PER_ACCOUNT = 5;
+const MAX_ATTEMPTS_PER_IP = 20;
 const LOCKOUT_MS = 10 * 60 * 1000;
-const loginAttempts = new Map();
+const MAX_TRACKED_KEYS = 10000;
 
-function isLockedOut(phone) {
-  const record = loginAttempts.get(phone);
-  if (!record) return false;
-  if (record.count < MAX_ATTEMPTS) return false;
-  if (Date.now() - record.firstAttempt > LOCKOUT_MS) {
-    loginAttempts.delete(phone);
-    return false;
-  }
-  return true;
+const ipPhoneAttempts = new Map();
+const ipAttempts = new Map();
+
+// Precomputed valid hash for constant-time comparison when a phone number does not exist
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('timing-guard-not-a-real-password', 10);
+
+function getClientIp(req) {
+  return String(req.ip || req.socket?.remoteAddress || 'unknown');
 }
 
-function recordFailure(phone) {
-  const record = loginAttempts.get(phone) || { count: 0, firstAttempt: Date.now() };
+function pruneMap(map) {
+  if (map.size < MAX_TRACKED_KEYS) return;
+  const now = Date.now();
+  for (const [k, v] of map.entries()) {
+    if (now - v.firstAttempt > LOCKOUT_MS) {
+      map.delete(k);
+    }
+  }
+  if (map.size >= MAX_TRACKED_KEYS) {
+    // Evict oldest entries if still full
+    const toDelete = Math.floor(MAX_TRACKED_KEYS / 2);
+    let count = 0;
+    for (const k of map.keys()) {
+      map.delete(k);
+      if (++count >= toDelete) break;
+    }
+  }
+}
+
+function isMapLocked(map, key, limit) {
+  const record = map.get(key);
+  if (!record) return false;
   if (Date.now() - record.firstAttempt > LOCKOUT_MS) {
+    map.delete(key);
+    return false;
+  }
+  return record.count >= limit;
+}
+
+function recordMapFailure(map, key) {
+  pruneMap(map);
+  const now = Date.now();
+  const record = map.get(key) || { count: 0, firstAttempt: now };
+  if (now - record.firstAttempt > LOCKOUT_MS) {
     record.count = 0;
-    record.firstAttempt = Date.now();
+    record.firstAttempt = now;
   }
   record.count += 1;
-  loginAttempts.set(phone, record);
+  map.set(key, record);
+}
+
+function clearLockoutsForPhone(phone) {
+  const suffix = `|${phone}`;
+  for (const key of ipPhoneAttempts.keys()) {
+    if (key.endsWith(suffix)) {
+      ipPhoneAttempts.delete(key);
+    }
+  }
 }
 
 function getSafeUserById(id) {
@@ -48,33 +96,59 @@ function getSafeUserById(id) {
   `).get(id);
 }
 
+function getTokenUserById(id) {
+  return db.prepare(`
+    SELECT id, name, role, cell_id, token_version
+    FROM users WHERE id = ?
+  `).get(id);
+}
+
 router.post('/login', (req, res) => {
-  const phone = String(req.body?.phone || '').trim();
+  const phone = normalizePhone(req.body?.phone);
   const password = String(req.body?.password || '');
   if (!phone || !password) {
     return res.status(400).json({ error: 'Phone number and password are required' });
   }
 
-  if (isLockedOut(phone)) {
+  const ip = getClientIp(req);
+  const ipPhoneKey = `${ip}|${phone}`;
+
+  if (
+    isMapLocked(ipPhoneAttempts, ipPhoneKey, MAX_ATTEMPTS_PER_ACCOUNT) ||
+    isMapLocked(ipAttempts, ip, MAX_ATTEMPTS_PER_IP)
+  ) {
     return res.status(429).json({ error: 'Too many failed attempts. Try again in 10 minutes.' });
   }
 
   const user = db.prepare('SELECT * FROM users WHERE phone = ? AND is_active = 1').get(phone);
-  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    recordFailure(phone);
+  const hashToCheck = user ? user.password_hash : DUMMY_PASSWORD_HASH;
+  const passwordOk = bcrypt.compareSync(password, hashToCheck);
+
+  if (!user || !passwordOk) {
+    recordMapFailure(ipPhoneAttempts, ipPhoneKey);
+    recordMapFailure(ipAttempts, ip);
     return res.status(401).json({ error: 'Invalid phone number or password' });
   }
 
-  loginAttempts.delete(phone);
+  ipPhoneAttempts.delete(ipPhoneKey);
   logAudit(db, user.id, 'login', `User ${user.name} logged in`);
 
+  const token = signToken(user);
+  setSessionCookie(req, res, token);
+
   const safeUser = getSafeUserById(user.id);
-  res.json({ token: signToken(user), user: safeUser });
+  res.json({ token, user: safeUser });
+});
+
+router.post('/logout', (req, res) => {
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
 });
 
 router.get('/me', authenticateAllowPasswordChange, (req, res) => {
   const user = getSafeUserById(req.user.id);
   if (!user || !user.is_active) {
+    clearSessionCookie(req, res);
     return res.status(401).json({ error: 'Account no longer active' });
   }
   res.json({ user });
@@ -87,8 +161,9 @@ router.post('/change-password', authenticateAllowPasswordChange, (req, res) => {
   if (!currentPassword || !newPassword) {
     return res.status(400).json({ error: 'Current password and new password are required' });
   }
-  if (newPassword.length < 8) {
-    return res.status(400).json({ error: 'New password must be at least 8 characters' });
+  const pwErr = validatePassword(newPassword, 'New password');
+  if (pwErr) {
+    return res.status(400).json({ error: pwErr });
   }
   if (newPassword === currentPassword) {
     return res.status(400).json({ error: 'New password must be different from your current password' });
@@ -103,13 +178,17 @@ router.post('/change-password', authenticateAllowPasswordChange, (req, res) => {
   }
 
   const hash = bcrypt.hashSync(newPassword, 10);
-  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?')
-    .run(hash, user.id);
+  db.prepare(
+    'UPDATE users SET password_hash = ?, must_change_password = 0, token_version = token_version + 1 WHERE id = ?'
+  ).run(hash, user.id);
 
   logAudit(db, user.id, 'change_password', `User "${user.name}" changed their password`);
 
+  const token = signToken(getTokenUserById(user.id));
+  setSessionCookie(req, res, token);
+
   const safeUser = getSafeUserById(user.id);
-  res.json({ ok: true, token: signToken(safeUser), user: safeUser });
+  res.json({ ok: true, token, user: safeUser });
 });
 
 router.get('/users', authenticate, requireRole('admin'), (req, res) => {
@@ -127,7 +206,7 @@ router.get('/users', authenticate, requireRole('admin'), (req, res) => {
 
 router.post('/users', authenticate, requireRole('admin'), (req, res) => {
   const name = String(req.body?.name || '').trim();
-  const phone = String(req.body?.phone || '').trim();
+  const phone = normalizePhone(req.body?.phone);
   const role = String(req.body?.role || '').trim();
   const rawPassword = req.body?.password !== undefined && req.body?.password !== null
     ? String(req.body.password)
@@ -138,6 +217,12 @@ router.post('/users', authenticate, requireRole('admin'), (req, res) => {
   if (!name || !phone || !role) {
     return res.status(400).json({ error: 'Name, phone and role are required' });
   }
+  if (name.length > 100) {
+    return res.status(400).json({ error: 'Name must be 100 characters or fewer' });
+  }
+  if (!isValidPhone(phone)) {
+    return res.status(400).json({ error: 'Phone number must be 7 to 15 digits (optional leading +)' });
+  }
   if (!['admin', 'treasurer', 'leader'].includes(role)) {
     return res.status(400).json({ error: 'Role must be admin, treasurer or leader' });
   }
@@ -147,8 +232,9 @@ router.post('/users', authenticate, requireRole('admin'), (req, res) => {
 
   let passwordToUse = rawPassword;
   if (passwordToUse) {
-    if (passwordToUse.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    const pwErr = validatePassword(passwordToUse, 'Password');
+    if (pwErr) {
+      return res.status(400).json({ error: pwErr });
     }
   } else {
     passwordToUse = generateTempPassword();
@@ -188,7 +274,8 @@ router.post('/users', authenticate, requireRole('admin'), (req, res) => {
   let newUserId;
   try {
     if (existingLeader && replaceExistingLeader) {
-      db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(existingLeader.id);
+      db.prepare('UPDATE users SET is_active = 0, token_version = token_version + 1 WHERE id = ?')
+        .run(existingLeader.id);
       logAudit(
         db,
         req.user.id,
@@ -222,7 +309,7 @@ router.patch('/users/:id', authenticate, requireRole('admin'), (req, res) => {
   }
 
   const name = req.body?.name !== undefined ? String(req.body.name).trim() : target.name;
-  const phone = req.body?.phone !== undefined ? String(req.body.phone).trim() : target.phone;
+  const phone = req.body?.phone !== undefined ? normalizePhone(req.body.phone) : target.phone;
   const replaceExistingLeader = Boolean(req.body?.replace_existing_leader);
 
   let cellId = target.cell_id;
@@ -232,11 +319,11 @@ router.patch('/users/:id', authenticate, requireRole('admin'), (req, res) => {
     cellId = null;
   }
 
-  if (!name) {
-    return res.status(400).json({ error: 'Name cannot be empty' });
+  if (!name || name.length > 100) {
+    return res.status(400).json({ error: 'Name must be between 1 and 100 characters' });
   }
-  if (!phone) {
-    return res.status(400).json({ error: 'Phone number cannot be empty' });
+  if (!isValidPhone(phone)) {
+    return res.status(400).json({ error: 'Phone number must be 7 to 15 digits (optional leading +)' });
   }
   if (target.role === 'leader' && !cellId) {
     return res.status(400).json({ error: 'Leaders must be assigned to a cell' });
@@ -277,7 +364,8 @@ router.patch('/users/:id', authenticate, requireRole('admin'), (req, res) => {
   db.exec('BEGIN');
   try {
     if (existingLeader && replaceExistingLeader) {
-      db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(existingLeader.id);
+      db.prepare('UPDATE users SET is_active = 0, token_version = token_version + 1 WHERE id = ?')
+        .run(existingLeader.id);
       logAudit(
         db,
         req.user.id,
@@ -290,7 +378,7 @@ router.patch('/users/:id', authenticate, requireRole('admin'), (req, res) => {
       .run(name, phone, cellId, target.id);
 
     if (phone !== target.phone) {
-      loginAttempts.delete(target.phone);
+      clearLockoutsForPhone(target.phone);
     }
 
     logAudit(
@@ -313,15 +401,19 @@ router.post('/users/:id/reset-password', authenticate, requireRole('admin'), (re
   if (!target) {
     return res.status(404).json({ error: 'User not found' });
   }
+  if (target.id === req.user.id) {
+    return res.status(400).json({ error: 'Use Change Password in the header to update your own password' });
+  }
 
   const temporaryPassword = generateTempPassword();
   const hash = bcrypt.hashSync(temporaryPassword, 10);
 
-  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?')
-    .run(hash, target.id);
+  db.prepare(
+    'UPDATE users SET password_hash = ?, must_change_password = 1, token_version = token_version + 1 WHERE id = ?'
+  ).run(hash, target.id);
 
-  // Clear any active login lockout for this phone number
-  loginAttempts.delete(target.phone);
+  // Clear any active per-account login lockouts for this phone number
+  clearLockoutsForPhone(target.phone);
 
   logAudit(db, req.user.id, 'reset_password', `Reset password for "${target.name}" (${target.phone})`);
 
@@ -337,7 +429,8 @@ router.patch('/users/:id/deactivate', authenticate, requireRole('admin'), (req, 
   if (!target) return res.status(404).json({ error: 'User not found' });
   if (target.id === req.user.id) return res.status(400).json({ error: 'You cannot deactivate yourself' });
 
-  db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(target.id);
+  db.prepare('UPDATE users SET is_active = 0, token_version = token_version + 1 WHERE id = ?')
+    .run(target.id);
   logAudit(db, req.user.id, 'deactivate_user', `Deactivated user "${target.name}"`);
   res.json({ ok: true, user: getSafeUserById(target.id) });
 });
@@ -380,7 +473,8 @@ router.patch('/users/:id/reactivate', authenticate, requireRole('admin'), (req, 
   db.exec('BEGIN');
   try {
     if (existingLeader && replaceExistingLeader) {
-      db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(existingLeader.id);
+      db.prepare('UPDATE users SET is_active = 0, token_version = token_version + 1 WHERE id = ?')
+        .run(existingLeader.id);
       logAudit(
         db,
         req.user.id,

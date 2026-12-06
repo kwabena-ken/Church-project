@@ -1,20 +1,47 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { api, getUser, saveSession, clearSession } from './api';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import {
+  api,
+  apiDownload,
+  buildQuery,
+  getToken,
+  getUser,
+  saveSession,
+  updateStoredUser,
+  clearSession
+} from './api';
+import { money, StatusBadge } from './utils';
+import { ForceChangePassword, ChangePasswordModal } from './components/PasswordModals';
+import { OfferingsFilterBar } from './components/OfferingsFilterBar';
+import { AdminZonesCells } from './components/AdminZonesCells';
+import { AdminUsers } from './components/AdminUsers';
 
-const money = (n) => `GHS ${Number(n).toFixed(2)}`;
+const EMPTY_FILTERS = {
+  q: '',
+  zone_id: 'all',
+  cell_id: 'all',
+  status: 'all',
+  from: '',
+  to: ''
+};
 
-const StatusBadge = ({ status }) => (
-  <span className={`badge badge-${status}`}>{status}</span>
-);
-
-function Header({ user, onLogout }) {
+function Header({ user, onOpenChangePassword, onLogout }) {
   return (
     <header className="header">
       <div>
         <h1>🕊️ Cell Offerings Tracker</h1>
-        <p className="muted">{user.name} · <span className="role-tag">{user.role}</span></p>
+        <p className="muted">
+          {user.name} · <span className="role-tag">{user.role}</span>
+          {user.cell_name ? ` · ${user.cell_name}` : ''}
+        </p>
       </div>
-      <button className="btn btn-outline" onClick={onLogout}>Log out</button>
+      <div className="header-actions">
+        <button className="btn btn-outline btn-sm" onClick={onOpenChangePassword}>
+          Change Password
+        </button>
+        <button className="btn btn-outline btn-sm" onClick={onLogout}>
+          Log out
+        </button>
+      </div>
     </header>
   );
 }
@@ -52,12 +79,22 @@ function Login({ onLogin }) {
         <p className="muted">Sign in to continue</p>
         {error && <div className="alert error">{error}</div>}
         <label>Phone number
-          <input value={phone} onChange={(e) => setPhone(e.target.value)}
-            placeholder="e.g. 0244123456" inputMode="tel" required />
+          <input
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            placeholder="e.g. 0244123456"
+            inputMode="tel"
+            required
+          />
         </label>
         <label>Password
-          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)}
-            placeholder="Your password" required />
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="Your password"
+            required
+          />
         </label>
         <button className="btn btn-primary btn-block" disabled={busy}>
           {busy ? 'Signing in…' : 'Sign in'}
@@ -69,13 +106,23 @@ function Login({ onLogin }) {
 
 /* ---------------- LEADER ---------------- */
 
-function SubmitOffering({ onDone }) {
+function SubmitOffering({ onDone, prefill, onClearPrefill }) {
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
   const [txn, setTxn] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (prefill) {
+      setAmount(String(prefill.amount));
+      setDate(prefill.meeting_date);
+      setTxn(prefill.momo_transaction_id);
+      setError('');
+      setSuccess('');
+    }
+  }, [prefill]);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -94,6 +141,7 @@ function SubmitOffering({ onDone }) {
       setSuccess('Offering submitted! It is now pending verification by the treasurer.');
       setAmount('');
       setTxn('');
+      onClearPrefill && onClearPrefill();
       onDone && onDone();
     } catch (err) {
       setError(err.message);
@@ -104,33 +152,75 @@ function SubmitOffering({ onDone }) {
 
   return (
     <form className="card" onSubmit={submit}>
-      <h2>Submit Offering</h2>
-      <p className="muted">Send the offering to the church momo number, then enter the details here.</p>
+      <div className="card-header-row">
+        <div>
+          <h2>{prefill ? `Resubmit Offering #${prefill.id}` : 'Submit Offering'}</h2>
+          <p className="muted">Send the offering to the church momo number, then enter the details here.</p>
+        </div>
+        {prefill && (
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            onClick={() => {
+              setAmount('');
+              setTxn('');
+              setDate(new Date().toISOString().slice(0, 10));
+              onClearPrefill();
+            }}
+          >
+            Cancel resubmit
+          </button>
+        )}
+      </div>
+
+      {prefill && (
+        <div className="alert warning small">
+          <strong>Resubmitting rejected offering:</strong>{' '}
+          {prefill.rejection_reason
+            ? `Treasurer noted "${prefill.rejection_reason}". Fix the details below and submit again.`
+            : 'Review and correct the details below, then submit again.'}
+        </div>
+      )}
+
       {error && <div className="alert error">{error}</div>}
       {success && <div className="alert success">{success}</div>}
       <label>Amount (GHS)
-        <input value={amount} onChange={(e) => setAmount(e.target.value)}
-          type="number" min="1" step="0.01" inputMode="decimal" placeholder="e.g. 150" required />
+        <input
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+          type="number"
+          min="1"
+          step="0.01"
+          inputMode="decimal"
+          placeholder="e.g. 150"
+          required
+        />
       </label>
       <label>Meeting date
         <input value={date} onChange={(e) => setDate(e.target.value)} type="date" required />
       </label>
       <label>Momo transaction ID
-        <input value={txn} onChange={(e) => setTxn(e.target.value)}
-          placeholder="From your payment confirmation SMS" required />
+        <input
+          value={txn}
+          onChange={(e) => setTxn(e.target.value)}
+          placeholder="From your payment confirmation SMS"
+          required
+        />
       </label>
       <button className="btn btn-primary btn-block" disabled={busy}>
-        {busy ? 'Submitting…' : 'Submit offering'}
+        {busy ? 'Submitting…' : prefill ? 'Resubmit offering' : 'Submit offering'}
       </button>
     </form>
   );
 }
 
-function LeaderHome({ user }) {
+function LeaderHome() {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [tab, setTab] = useState('history');
   const [reimbursed, setReimbursed] = useState([]);
+  const [resubmitTarget, setResubmitTarget] = useState(null);
+  const submitFormRef = useRef(null);
 
   const load = useCallback(async () => {
     try {
@@ -146,6 +236,11 @@ function LeaderHome({ user }) {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  const handleResubmit = (offering) => {
+    setResubmitTarget(offering);
+    submitFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   if (error) return <div className="alert error">{error}</div>;
   if (!data) return <p className="muted">Loading…</p>;
@@ -167,11 +262,21 @@ function LeaderHome({ user }) {
         </div>
       </div>
 
-      <SubmitOffering onDone={load} />
+      <div ref={submitFormRef}>
+        <SubmitOffering
+          onDone={load}
+          prefill={resubmitTarget}
+          onClearPrefill={() => setResubmitTarget(null)}
+        />
+      </div>
 
       <div className="tabs">
-        <button className={tab === 'history' ? 'tab active' : 'tab'} onClick={() => setTab('history')}>My submissions</button>
-        <button className={tab === 'reimb' ? 'tab active' : 'tab'} onClick={() => setTab('reimb')}>Reimbursements</button>
+        <button className={tab === 'history' ? 'tab active' : 'tab'} onClick={() => setTab('history')}>
+          My submissions
+        </button>
+        <button className={tab === 'reimb' ? 'tab active' : 'tab'} onClick={() => setTab('reimb')}>
+          Reimbursements
+        </button>
       </div>
 
       {tab === 'history' && (
@@ -187,6 +292,15 @@ function LeaderHome({ user }) {
                 )}
               </div>
               <div className="row-right">
+                {o.status === 'rejected' && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => handleResubmit(o)}
+                  >
+                    Resubmit
+                  </button>
+                )}
                 {o.reimbursed_at && <span className="badge badge-reimbursed">reimbursed</span>}
                 <StatusBadge status={o.status} />
               </div>
@@ -197,12 +311,16 @@ function LeaderHome({ user }) {
 
       {tab === 'reimb' && (
         <div className="card">
-          {reimbursed.length === 0 && <p className="muted">No reimbursements yet. Verified offerings will appear here once paid out on Sunday.</p>}
+          {reimbursed.length === 0 && (
+            <p className="muted">
+              No reimbursements yet. Verified offerings will appear here once paid out on Sunday.
+            </p>
+          )}
           {reimbursed.map((r) => (
             <div key={r.id} className="row">
               <div>
                 <strong>{money(r.amount)}</strong> · {r.meeting_date}
-                <div className="muted small">Paid {r.paid_at}</div>
+                <div className="muted small">Txn: {r.momo_transaction_id} · Paid {r.paid_at}</div>
               </div>
               <span className="badge badge-reimbursed">paid</span>
             </div>
@@ -242,8 +360,12 @@ function RejectDialog({ offering, onDone, onCancel }) {
       <h3>Reject offering #{offering.id} — {offering.cell_name} ({money(offering.amount)})</h3>
       {error && <div className="alert error">{error}</div>}
       <label>Reason (the leader will see this)
-        <input value={reason} onChange={(e) => setReason(e.target.value)}
-          placeholder="e.g. Transaction ID not found in momo messages" required />
+        <input
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          placeholder="e.g. Transaction ID not found in momo messages"
+          required
+        />
       </label>
       <div className="btn-row">
         <button type="button" className="btn btn-outline" onClick={onCancel}>Cancel</button>
@@ -253,33 +375,69 @@ function RejectDialog({ offering, onDone, onCancel }) {
   );
 }
 
-function TreasurerHome({ user }) {
+function TreasurerHome() {
   const [pending, setPending] = useState([]);
   const [due, setDue] = useState([]);
   const [totalDue, setTotalDue] = useState(0);
+  const [offerings, setOfferings] = useState([]);
   const [allReimb, setAllReimb] = useState([]);
+  const [zones, setZones] = useState([]);
+  const [cells, setCells] = useState([]);
+
+  const [offeringFilters, setOfferingFilters] = useState(EMPTY_FILTERS);
+  const [reimbFilters, setReimbFilters] = useState(EMPTY_FILTERS);
+  const [exporting, setExporting] = useState(false);
+
   const [error, setError] = useState('');
   const [tab, setTab] = useState('pending');
   const [rejecting, setRejecting] = useState(null);
   const [message, setMessage] = useState('');
 
-  const load = useCallback(async () => {
+  const loadCore = useCallback(async () => {
     try {
-      const [p, d, r] = await Promise.all([
+      const [p, d, z, c] = await Promise.all([
         api('/offerings/pending'),
         api('/reimbursements/due'),
-        api('/reimbursements')
+        api('/zones'),
+        api('/cells')
       ]);
       setPending(p.offerings);
       setDue(d.due);
       setTotalDue(d.total_due);
-      setAllReimb(r.reimbursements);
+      setZones(z.zones);
+      setCells(c.cells);
     } catch (err) {
       setError(err.message);
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  const loadOfferings = useCallback(async (filters) => {
+    try {
+      const data = await api(`/offerings${buildQuery(filters)}`);
+      setOfferings(data.offerings);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, []);
+
+  const loadReimbursements = useCallback(async (filters) => {
+    try {
+      const data = await api(`/reimbursements${buildQuery(filters)}`);
+      setAllReimb(data.reimbursements);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, []);
+
+  useEffect(() => { loadCore(); }, [loadCore]);
+  useEffect(() => { loadOfferings(offeringFilters); }, [loadOfferings, offeringFilters]);
+  useEffect(() => { loadReimbursements(reimbFilters); }, [loadReimbursements, reimbFilters]);
+
+  const reloadAll = () => {
+    loadCore();
+    loadOfferings(offeringFilters);
+    loadReimbursements(reimbFilters);
+  };
 
   const verify = async (id) => {
     setError('');
@@ -287,7 +445,7 @@ function TreasurerHome({ user }) {
     try {
       await api(`/offerings/${id}/verify`, { method: 'PATCH' });
       setMessage(`Offering #${id} verified.`);
-      load();
+      reloadAll();
     } catch (err) {
       setError(err.message);
     }
@@ -302,13 +460,23 @@ function TreasurerHome({ user }) {
         body: JSON.stringify({ offering_id: offeringId })
       });
       setMessage(`Reimbursed offering #${offeringId}.`);
-      load();
+      reloadAll();
     } catch (err) {
       setError(err.message);
     }
   };
 
-  if (error && !pending.length) return <div className="alert error">{error}</div>;
+  const exportCsv = async (endpoint, filters, fallback) => {
+    setError('');
+    setExporting(true);
+    try {
+      await apiDownload(`${endpoint}${buildQuery(filters)}`, fallback);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div className="stack">
@@ -327,9 +495,11 @@ function TreasurerHome({ user }) {
       {error && <div className="alert error">{error}</div>}
 
       {rejecting && (
-        <RejectDialog offering={rejecting}
-          onDone={() => { setRejecting(null); setMessage('Offering rejected.'); load(); }}
-          onCancel={() => setRejecting(null)} />
+        <RejectDialog
+          offering={rejecting}
+          onDone={() => { setRejecting(null); setMessage('Offering rejected.'); reloadAll(); }}
+          onCancel={() => setRejecting(null)}
+        />
       )}
 
       <div className="tabs">
@@ -339,8 +509,11 @@ function TreasurerHome({ user }) {
         <button className={tab === 'due' ? 'tab active' : 'tab'} onClick={() => setTab('due')}>
           To reimburse ({due.length})
         </button>
+        <button className={tab === 'offerings' ? 'tab active' : 'tab'} onClick={() => setTab('offerings')}>
+          All offerings
+        </button>
         <button className={tab === 'history' ? 'tab active' : 'tab'} onClick={() => setTab('history')}>
-          History
+          Reimbursements
         </button>
       </div>
 
@@ -351,12 +524,12 @@ function TreasurerHome({ user }) {
           {pending.map((o) => (
             <div key={o.id} className="row">
               <div>
-                <strong>{o.cell_name}</strong> · {money(o.amount)} · {o.meeting_date}
-                <div className="muted small">Txn: {o.momo_transaction_id} · by {o.leader_name}</div>
+                <strong>{o.cell_name}</strong> <span className="muted small">({o.zone_name})</span> · {money(o.amount)} · {o.meeting_date}
+                <div className="muted small">Txn: {o.momo_transaction_id} · by {o.leader_name} ({o.leader_phone})</div>
               </div>
               <div className="row-right">
-                <button className="btn btn-verify" onClick={() => verify(o.id)}>Verify</button>
-                <button className="btn btn-outline" onClick={() => setRejecting(o)}>Reject</button>
+                <button className="btn btn-verify btn-sm" onClick={() => verify(o.id)}>Verify</button>
+                <button className="btn btn-outline btn-sm" onClick={() => setRejecting(o)}>Reject</button>
               </div>
             </div>
           ))}
@@ -370,10 +543,44 @@ function TreasurerHome({ user }) {
           {due.map((o) => (
             <div key={o.offering_id} className="row">
               <div>
-                <strong>{o.cell_name}</strong> · {money(o.amount)} · {o.meeting_date}
-                <div className="muted small">Leader: {o.leader_name} ({o.leader_phone})</div>
+                <strong>{o.cell_name}</strong> <span className="muted small">({o.zone_name})</span> · {money(o.amount)} · {o.meeting_date}
+                <div className="muted small">Leader: {o.leader_name} ({o.leader_phone}) · Txn: {o.momo_transaction_id}</div>
               </div>
-              <button className="btn btn-primary" onClick={() => reimburse(o.offering_id)}>Mark reimbursed</button>
+              <button className="btn btn-primary btn-sm" onClick={() => reimburse(o.offering_id)}>
+                Mark reimbursed
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === 'offerings' && (
+        <div className="card">
+          <h2>All offerings ({offerings.length})</h2>
+          <OfferingsFilterBar
+            filters={offeringFilters}
+            onChange={setOfferingFilters}
+            onReset={() => setOfferingFilters(EMPTY_FILTERS)}
+            onExport={() => exportCsv('/offerings/export', offeringFilters, 'offerings.csv')}
+            exporting={exporting}
+            zones={zones}
+            cells={cells}
+            showStatus
+          />
+          {offerings.length === 0 && <p className="muted small">No offerings match your filters.</p>}
+          {offerings.map((o) => (
+            <div key={o.id} className="row">
+              <div>
+                <strong>{o.cell_name}</strong> <span className="muted small">({o.zone_name})</span> · {money(o.amount)} · {o.meeting_date}
+                <div className="muted small">Txn: {o.momo_transaction_id} · by {o.leader_name}</div>
+                {o.status === 'rejected' && o.rejection_reason && (
+                  <div className="muted small text-danger">Reason: {o.rejection_reason}</div>
+                )}
+              </div>
+              <div className="row-right">
+                {o.reimbursed_at && <span className="badge badge-reimbursed">reimbursed</span>}
+                <StatusBadge status={o.status} />
+              </div>
             </div>
           ))}
         </div>
@@ -381,12 +588,26 @@ function TreasurerHome({ user }) {
 
       {tab === 'history' && (
         <div className="card">
-          {allReimb.length === 0 && <p className="muted">No reimbursements yet.</p>}
+          <h2>Reimbursements ({allReimb.length})</h2>
+          <OfferingsFilterBar
+            filters={reimbFilters}
+            onChange={setReimbFilters}
+            onReset={() => setReimbFilters(EMPTY_FILTERS)}
+            onExport={() => exportCsv('/reimbursements/export', reimbFilters, 'reimbursements.csv')}
+            exporting={exporting}
+            zones={zones}
+            cells={cells}
+            showStatus={false}
+            searchPlaceholder="Search txn ID, cell, or leader…"
+          />
+          {allReimb.length === 0 && <p className="muted small">No reimbursements match your filters.</p>}
           {allReimb.map((r) => (
             <div key={r.id} className="row">
               <div>
-                <strong>{r.cell_name}</strong> · {money(r.amount)} · {r.meeting_date}
-                <div className="muted small">Txn {r.momo_transaction_id} · paid to {r.paid_to_name} by {r.paid_by_name} on {r.paid_at}</div>
+                <strong>{r.cell_name}</strong> <span className="muted small">({r.zone_name})</span> · {money(r.amount)} · {r.meeting_date}
+                <div className="muted small">
+                  Txn {r.momo_transaction_id} · paid to {r.paid_to_name} by {r.paid_by_name} on {r.paid_at}
+                </div>
               </div>
               <span className="badge badge-reimbursed">paid</span>
             </div>
@@ -400,20 +621,77 @@ function TreasurerHome({ user }) {
 /* ---------------- ADMIN ---------------- */
 
 function AdminHome({ user }) {
-  const [offerings, setOfferings] = useState([]);
-  const [reimb, setReimb] = useState([]);
+  const [tab, setTab] = useState('offerings');
+  const [allOfferings, setAllOfferings] = useState([]);
+  const [filteredOfferings, setFilteredOfferings] = useState([]);
+  const [allReimb, setAllReimb] = useState([]);
+  const [filteredReimb, setFilteredReimb] = useState([]);
+  const [zones, setZones] = useState([]);
+  const [cells, setCells] = useState([]);
+  const [users, setUsers] = useState([]);
+
+  const [offeringFilters, setOfferingFilters] = useState(EMPTY_FILTERS);
+  const [reimbFilters, setReimbFilters] = useState(EMPTY_FILTERS);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
 
-  useEffect(() => {
-    Promise.all([api('/offerings'), api('/reimbursements')])
-      .then(([o, r]) => { setOfferings(o.offerings); setReimb(r.reimbursements); })
-      .catch((err) => setError(err.message));
+  const loadDirectory = useCallback(async () => {
+    try {
+      const [z, c, u, o, r] = await Promise.all([
+        api('/zones'),
+        api('/cells'),
+        api('/auth/users'),
+        api('/offerings'),
+        api('/reimbursements')
+      ]);
+      setZones(z.zones);
+      setCells(c.cells);
+      setUsers(u.users);
+      setAllOfferings(o.offerings);
+      setAllReimb(r.reimbursements);
+    } catch (err) {
+      setError(err.message);
+    }
   }, []);
 
-  if (error) return <div className="alert error">{error}</div>;
+  const loadFilteredOfferings = useCallback(async (filters) => {
+    try {
+      const data = await api(`/offerings${buildQuery(filters)}`);
+      setFilteredOfferings(data.offerings);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, []);
 
-  const totalSubmitted = offerings.filter(o => o.status !== 'rejected').reduce((s, o) => s + o.amount, 0);
-  const totalReimbursed = reimb.reduce((s, r) => s + r.amount, 0);
+  const loadFilteredReimb = useCallback(async (filters) => {
+    try {
+      const data = await api(`/reimbursements${buildQuery(filters)}`);
+      setFilteredReimb(data.reimbursements);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, []);
+
+  useEffect(() => { loadDirectory(); }, [loadDirectory]);
+  useEffect(() => { loadFilteredOfferings(offeringFilters); }, [loadFilteredOfferings, offeringFilters]);
+  useEffect(() => { loadFilteredReimb(reimbFilters); }, [loadFilteredReimb, reimbFilters]);
+
+  const exportCsv = async (endpoint, filters, fallback) => {
+    setError('');
+    setExporting(true);
+    try {
+      await apiDownload(`${endpoint}${buildQuery(filters)}`, fallback);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const totalSubmitted = allOfferings
+    .filter((o) => o.status !== 'rejected')
+    .reduce((s, o) => s + o.amount, 0);
+  const totalReimbursed = allReimb.reduce((s, r) => s + r.amount, 0);
 
   return (
     <div className="stack">
@@ -428,26 +706,96 @@ function AdminHome({ user }) {
         </div>
         <div className="stat-card">
           <span className="stat-label">Total submissions</span>
-          <span className="stat-value">{offerings.length}</span>
+          <span className="stat-value">{allOfferings.length}</span>
         </div>
       </div>
 
-      <div className="card">
-        <h2>All offerings</h2>
-        {offerings.length === 0 && <p className="muted">No offerings recorded yet.</p>}
-        {offerings.map((o) => (
-          <div key={o.id} className="row">
-            <div>
-              <strong>{o.cell_name}</strong> · {money(o.amount)} · {o.meeting_date}
-              <div className="muted small">Txn {o.momo_transaction_id} · by {o.leader_name}</div>
-            </div>
-            <div className="row-right">
-              {o.reimbursed_at && <span className="badge badge-reimbursed">reimbursed</span>}
-              <StatusBadge status={o.status} />
-            </div>
-          </div>
-        ))}
+      {error && <div className="alert error">{error}</div>}
+
+      <div className="tabs">
+        <button className={tab === 'offerings' ? 'tab active' : 'tab'} onClick={() => setTab('offerings')}>
+          Offerings
+        </button>
+        <button className={tab === 'reimbursements' ? 'tab active' : 'tab'} onClick={() => setTab('reimbursements')}>
+          Reimbursements
+        </button>
+        <button className={tab === 'zones' ? 'tab active' : 'tab'} onClick={() => setTab('zones')}>
+          Zones & Cells
+        </button>
+        <button className={tab === 'users' ? 'tab active' : 'tab'} onClick={() => setTab('users')}>
+          Users
+        </button>
       </div>
+
+      {tab === 'offerings' && (
+        <div className="card">
+          <h2>All offerings ({filteredOfferings.length})</h2>
+          <p className="muted small">Read-only oversight view. Only the Treasurer can verify, reject, or reimburse.</p>
+          <OfferingsFilterBar
+            filters={offeringFilters}
+            onChange={setOfferingFilters}
+            onReset={() => setOfferingFilters(EMPTY_FILTERS)}
+            onExport={() => exportCsv('/offerings/export', offeringFilters, 'offerings.csv')}
+            exporting={exporting}
+            zones={zones}
+            cells={cells}
+            showStatus
+          />
+          {filteredOfferings.length === 0 && <p className="muted small">No offerings found.</p>}
+          {filteredOfferings.map((o) => (
+            <div key={o.id} className="row">
+              <div>
+                <strong>{o.cell_name}</strong> <span className="muted small">({o.zone_name})</span> · {money(o.amount)} · {o.meeting_date}
+                <div className="muted small">Txn {o.momo_transaction_id} · by {o.leader_name}</div>
+                {o.status === 'rejected' && o.rejection_reason && (
+                  <div className="muted small text-danger">Reason: {o.rejection_reason}</div>
+                )}
+              </div>
+              <div className="row-right">
+                {o.reimbursed_at && <span className="badge badge-reimbursed">reimbursed</span>}
+                <StatusBadge status={o.status} />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === 'reimbursements' && (
+        <div className="card">
+          <h2>All reimbursements ({filteredReimb.length})</h2>
+          <OfferingsFilterBar
+            filters={reimbFilters}
+            onChange={setReimbFilters}
+            onReset={() => setReimbFilters(EMPTY_FILTERS)}
+            onExport={() => exportCsv('/reimbursements/export', reimbFilters, 'reimbursements.csv')}
+            exporting={exporting}
+            zones={zones}
+            cells={cells}
+            showStatus={false}
+            searchPlaceholder="Search txn ID, cell, or leader…"
+          />
+          {filteredReimb.length === 0 && <p className="muted small">No reimbursements found.</p>}
+          {filteredReimb.map((r) => (
+            <div key={r.id} className="row">
+              <div>
+                <strong>{r.cell_name}</strong> <span className="muted small">({r.zone_name})</span> · {money(r.amount)} · {r.meeting_date}
+                <div className="muted small">
+                  Txn {r.momo_transaction_id} · paid to {r.paid_to_name} by {r.paid_by_name} on {r.paid_at}
+                </div>
+              </div>
+              <span className="badge badge-reimbursed">paid</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === 'zones' && (
+        <AdminZonesCells zones={zones} cells={cells} onChanged={loadDirectory} />
+      )}
+
+      {tab === 'users' && (
+        <AdminUsers currentUser={user} users={users} cells={cells} onChanged={loadDirectory} />
+      )}
     </div>
   );
 }
@@ -456,22 +804,59 @@ function AdminHome({ user }) {
 
 export default function App() {
   const [user, setUser] = useState(getUser());
+  const [showChangePw, setShowChangePw] = useState(false);
 
   const logout = () => {
     clearSession();
+    setShowChangePw(false);
     setUser(null);
   };
 
+  // Refresh live user profile on mount so must_change_password and cell assignments stay in sync
+  useEffect(() => {
+    if (!getToken()) return;
+    api('/auth/me')
+      .then((data) => {
+        updateStoredUser(data.user);
+        setUser(data.user);
+      })
+      .catch(() => {
+        clearSession();
+        setUser(null);
+      });
+  }, []);
+
   if (!user) return <Login onLogin={setUser} />;
+
+  if (user.must_change_password) {
+    return (
+      <ForceChangePassword
+        user={user}
+        onChanged={(updated) => setUser(updated)}
+        onLogout={logout}
+      />
+    );
+  }
 
   return (
     <div className="app">
-      <Header user={user} onLogout={logout} />
+      <Header
+        user={user}
+        onOpenChangePassword={() => setShowChangePw(true)}
+        onLogout={logout}
+      />
       <main>
         {user.role === 'leader' && <LeaderHome user={user} />}
         {user.role === 'treasurer' && <TreasurerHome user={user} />}
         {user.role === 'admin' && <AdminHome user={user} />}
       </main>
+
+      {showChangePw && (
+        <ChangePasswordModal
+          onClose={() => setShowChangePw(false)}
+          onChanged={(updated) => setUser(updated)}
+        />
+      )}
     </div>
   );
 }

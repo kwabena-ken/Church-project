@@ -1,11 +1,14 @@
-﻿{
+{
   "name": "cell-offerings-server",
   "version": "1.0.0",
   "description": "Backend API for the Church Cell Offerings Tracker",
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node --watch src/index.js"
+    "dev": "node --watch src/index.js",
+    "seed": "node seed.js",
+    "seed:clean": "node seed.js --clean",
+    "test": "node test.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

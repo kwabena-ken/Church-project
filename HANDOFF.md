@@ -2,7 +2,7 @@
 
 **Purpose of this document:** to brief any developer or AI agent continuing this project. It records what the project is, what has been built and verified so far, technical decisions made (and why), known issues, and exactly what remains.
 
-**Last updated:** 2026-09-25
+**Last updated:** 2026-12-06
 
 ---
 
@@ -22,7 +22,15 @@ The church operates a **cell system**: the congregation is organized into small 
 
 ---
 
-## 2. Current Status: Phases 1–3 COMPLETE and tested
+## 2. Current Status: Phases 1–4 COMPLETE and tested
+
+### Phase 4 — Go-Live Readiness & Workflow Improvements (DONE, verified via `server/test.js`)
+- **Passwords & first-login security:** `must_change_password` column + forced first-login screen & API enforcement, self-service `POST /api/auth/change-password`, Admin one-click `POST /api/auth/users/:id/reset-password` (auto-generated temp password shown once with Copy button + lockout clearing), optional password on user creation.
+- **Role separation:** `PATCH /api/offerings/:id/verify`, `PATCH /api/offerings/:id/reject`, and `POST /api/reimbursements` tightened strictly to `treasurer` only; Admin retains read-only oversight.
+- **Admin management:** Full Zone CRUD (`/api/zones`), Cell CRUD + archive/reactivate (`/api/cells`), User edit/deactivate/reactivate + 1-active-leader-per-cell enforcement (with clean leader replacement), tabbed Admin UI (`Offerings | Reimbursements | Zones & Cells | Users`).
+- **Clean launch & bulk CSV import:** `node seed.js --clean` (or `SEED_MODE=clean`) for Admin + Treasurer only; `POST /api/cells/import` with `dry_run` preview/validation, atomic transaction commit, and one-time temporary passwords CSV download.
+- **Workflow upgrades:** Search/filter on offerings & reimbursements (`q`, `zone_id`, `cell_id`, `status`, `from`, `to`), pure-JS UTF-8 Excel-friendly CSV export endpoints (`/api/offerings/export`, `/api/reimbursements/export`), and Leader **Resubmit** on rejected offerings backed by a partial unique index (`WHERE status != 'rejected'`).
+- **Deployment readiness & tests:** Configurable `DB_PATH`, plain-English `DEPLOYMENT.md` (local, Railway, Render), and automated `server/test.js` suite (12 test groups passing).
 
 ### Phase 1 — Foundation (DONE, verified)
 - Express server (`server/`) with SQLite database (Node.js built-in `node:sqlite`)
